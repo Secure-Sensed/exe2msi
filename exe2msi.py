@@ -24,38 +24,89 @@ UPGRADE_NAMESPACE = uuid.UUID("8f0c4b8e-3a5e-4e0a-9d63-1a3f7f0e2b11")
 # (key, human label, magic byte strings found inside the installer, silent switches)
 INSTALLER_TYPES = [
     (
-        "inno",
-        "Inno Setup",
-        [b"Inno Setup", b"JR.Inno.Setup"],
-        "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-",
-    ),
-    (
-        "nsis",
-        "NSIS",
-        [b"Nullsoft Install System", b"Nullsoft.NSIS", b"NullsoftInst"],
-        "/S",
-    ),
-    (
-        "installshield",
-        "InstallShield",
-        [b"InstallShield"],
-        '/s /v"/qn REBOOT=ReallySuppress"',
-    ),
-    (
         "burn",
         "WiX Burn bundle",
-        [b".wixburn", b"WixBundle"],
+        [b".wixburn", b"WixBundle", b"wixburn"],
         "/quiet /norestart",
     ),
     (
         "advanced-installer",
         "Advanced Installer",
-        [b"Advanced Installer"],
+        [b"Advanced Installer", b"AdvancedInstaller"],
         "/exenoui /qn",
+    ),
+    (
+        "inno",
+        "Inno Setup",
+        [b"Inno Setup", b"JR.Inno.Setup", b"InnoSetup"],
+        "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-",
+    ),
+    (
+        "installshield",
+        "InstallShield",
+        [b"InstallShield", b"InstallScript", b"ISSetup"],
+        '/s /v"/qn REBOOT=ReallySuppress"',
+    ),
+    (
+        "nsis",
+        "NSIS",
+        [
+            b"Nullsoft Install System",
+            b"Nullsoft.NSIS",
+            b"NullsoftInst",
+            b"Nullsoft Installer",
+            b"NSIS Error",
+        ],
+        "/S",
+    ),
+    (
+        "installaware",
+        "InstallAware",
+        [b"InstallAware"],
+        "/s",
+    ),
+    (
+        "installanywhere",
+        "InstallAnywhere",
+        [b"InstallAnywhere"],
+        "-i silent",
+    ),
+    (
+        "bitrock",
+        "BitRock InstallBuilder",
+        [b"BitRock", b"InstallBuilder"],
+        "--mode unattended",
+    ),
+    (
+        "wise",
+        "Wise Installation System",
+        [b"Wise Installation", b"Wise Installer", b"WiseSetup"],
+        "/s",
+    ),
+    (
+        "squirrel",
+        "Squirrel installer",
+        [b"SquirrelAwareVersion", b"Squirrel.Windows"],
+        "--silent",
     ),
 ]
 
+GENERIC_KEY = "generic"
+GENERIC_LABEL = "Generic installer (best-effort silent)"
+GENERIC_SILENT_ARGS = "/S"
+
 TYPE_BY_KEY = {key: (label, args) for key, label, _sigs, args in INSTALLER_TYPES}
+TYPE_BY_KEY[GENERIC_KEY] = (GENERIC_LABEL, GENERIC_SILENT_ARGS)
+
+
+def _has_signature(data: bytes, signature: bytes) -> bool:
+    """Match a framework signature in ASCII/UTF-8 or UTF-16LE resources."""
+    if signature in data:
+        return True
+    try:
+        return signature.decode("ascii").encode("utf-16le") in data
+    except UnicodeDecodeError:
+        return False
 
 
 class BuildError(Exception):
@@ -66,7 +117,7 @@ def detect_installer(path: Path):
     """Return (key, label, silent_args) for the EXE at *path*."""
     data = path.read_bytes()
     for key, label, signatures, silent_args in INSTALLER_TYPES:
-        if any(sig in data for sig in signatures):
+        if any(_has_signature(data, sig) for sig in signatures):
             return key, label, silent_args
     return "unknown", "unrecognized installer", None
 
@@ -115,18 +166,22 @@ def render_wxs(name, manufacturer, version, upgrade, payload_name, silent_args, 
       UpgradeCode={quoteattr(upgrade)}>
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" />
     <Media Id="1" Cabinet="payload.cab" EmbedCab="yes" />
+    <!-- Suppress Windows Installer restart prompts; the wrapped installer is also told not to restart. -->
+    <Property Id="REBOOT" Value="ReallySuppress" />
 
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="ProgramFilesFolder">
         <Directory Id="INSTALLDIR" Name={quoteattr(install_dir)}>
           <Component Id="WrappedInstaller" Guid="*">
             <File Id="PayloadFile" Source={quoteattr(payload_name)} KeyPath="yes" />
+            <RemoveFolder Id="RemoveInstallDir" On="uninstall" />
           </Component>
         </Directory>
       </Directory>
     </Directory>
 
-    <!-- Run the embedded installer automatically with its silent switches. -->
+    <!-- Run the embedded installer from the elevated MSI service context (Impersonate=no),
+         so the wrapped EXE inherits administrator rights and does not trigger a second UAC prompt. -->
     <CustomAction
         Id="RunWrappedInstaller"
         FileKey="PayloadFile"
@@ -190,11 +245,10 @@ def build_msi(exe_path, output_path, *, name=None, manufacturer="Unknown",
 
     if silent_args is None:
         if detected_args is None:
-            raise BuildError(
-                f"could not recognize the installer framework in {exe_path.name}. "
-                "Pass the silent switches explicitly with --silent-args (e.g. --silent-args \"/S\") "
-                "or force a type with --type."
-            )
+            # Best-effort fallback: most unrecognized Windows installers either
+            # honor /S or ignore it safely. Users can override with --silent-args.
+            detected_key = GENERIC_KEY
+            detected_label, detected_args = TYPE_BY_KEY[GENERIC_KEY]
         silent_args = detected_args
 
     name = (name or exe_path.stem).strip() or "Wrapped Installer"
@@ -287,7 +341,7 @@ def parse_args(argv=None):
         "--type",
         default="auto",
         choices=["auto", *TYPE_BY_KEY],
-        help="installer framework (default: auto-detect)",
+        help="installer framework (default: auto-detect; 'generic' uses /S)",
     )
     parser.add_argument(
         "--silent-args",
@@ -309,7 +363,10 @@ def main(argv=None):
                 raise BuildError(f"input file not found: {exe_path}")
             key, label, silent = detect_installer(exe_path)
             print(f"Installer framework: {label} ({key})")
-            print(f"Silent switches:     {silent or '(unknown - pass --silent-args)'}")
+            if silent:
+                print(f"Silent switches:     {silent}")
+            else:
+                print(f"Silent switches:     {GENERIC_SILENT_ARGS} (generic fallback - override with --silent-args if needed)")
             return 0
 
         output_path = Path(args.output) if args.output else exe_path.with_suffix(".msi")

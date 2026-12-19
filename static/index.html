@@ -51,6 +51,12 @@
               <option value="installshield">InstallShield</option>
               <option value="burn">WiX Burn</option>
               <option value="advanced-installer">Advanced Installer</option>
+              <option value="installaware">InstallAware</option>
+              <option value="installanywhere">InstallAnywhere</option>
+              <option value="bitrock">BitRock InstallBuilder</option>
+              <option value="wise">Wise Installation System</option>
+              <option value="squirrel">Squirrel</option>
+              <option value="generic">Generic (best-effort /S)</option>
             </select>
           </label>
           <label>
@@ -58,7 +64,7 @@
             <input type="text" id="silent-args" placeholder="Auto (framework default)" autocomplete="off">
           </label>
         </div>
-        <p class="hint">Unknown installer? Enter the silent switches from its documentation (for example <code>/S</code> or <code>/quiet</code>).</p>
+        <p class="hint">Unrecognized installers automatically use a generic silent mode (<code>/S</code>). Enter custom switches here if the installer documentation specifies them.</p>
       </details>
 
       <div class="actions">
@@ -97,7 +103,9 @@
         dialogs. Run it with <code>msiexec /i file.msi /qn /norestart</code> for a fully silent install.
       </p>
       <p class="fine">
-        Files are processed on the server and deleted automatically after 60 minutes.
+        The wrapped installer runs elevated inside the MSI service, so Windows shows at most one
+        UAC approval for the package itself — and none when deployed by an administrator or
+        management tool. Files are processed on the server and deleted automatically after 60 minutes.
         An arbitrary EXE cannot be converted into a native MSI, so the installed files are created by
         the original installer and the app keeps its own uninstall entry.
       </p>

@@ -42,7 +42,7 @@ the MSI or the wrapped EXE.
 | `--name NAME` | Product name in Programs and Features (default: EXE file name) |
 | `--manufacturer NAME` | Publisher name (default: `Unknown`) |
 | `--version X.Y.Z` | Product version (default: `1.0.0.0`) |
-| `--type TYPE` | Force installer framework: `inno`, `nsis`, `installshield`, `burn`, `advanced-installer` |
+| `--type TYPE` | Force installer framework: `inno`, `nsis`, `installshield`, `burn`, `advanced-installer`, `installaware`, `installanywhere`, `bitrock`, `wise`, `squirrel`, `generic` |
 | `--silent-args "..."` | Override the switches appended to the embedded EXE |
 | `--save-wxs` | Also keep the generated WiX source (`out.msi.wxs`) next to the MSI |
 | `--force` | Overwrite an existing output file |
@@ -52,26 +52,54 @@ the MSI or the wrapped EXE.
 
 | Framework | Detection signature | Silent switches |
 | --- | --- | --- |
-| Inno Setup | `Inno Setup`, `JR.Inno.Setup` | `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-` |
-| NSIS | `Nullsoft Install System` | `/S` |
-| InstallShield | `InstallShield` | `/s /v"/qn REBOOT=ReallySuppress"` |
+| Inno Setup | `Inno Setup`, `JR.Inno.Setup`, `InnoSetup` | `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-` |
+| NSIS | `Nullsoft Install System`, `Nullsoft.NSIS`, `NSIS Error` | `/S` |
+| InstallShield | `InstallShield`, `InstallScript`, `ISSetup` | `/s /v"/qn REBOOT=ReallySuppress"` |
 | WiX Burn | `.wixburn`, `WixBundle` | `/quiet /norestart` |
 | Advanced Installer | `Advanced Installer` | `/exenoui /qn` |
+| InstallAware | `InstallAware` | `/s` |
+| InstallAnywhere | `InstallAnywhere` | `-i silent` |
+| BitRock InstallBuilder | `BitRock`, `InstallBuilder` | `--mode unattended` |
+| Wise | `Wise Installation`, `WiseSetup` | `/s` |
+| Squirrel | `SquirrelAwareVersion`, `Squirrel.Windows` | `--silent` |
 
-If the installer cannot be recognized, pass `--silent-args` with the switches
-from its documentation (or `--silent-args ""` to run it with no arguments).
+Signatures are matched in both ASCII/UTF-8 and UTF-16LE resources. If the
+installer cannot be recognized, the generic silent fallback (`/S`) is applied
+so it still builds an unattended package; override it with `--silent-args` when
+the installer documentation specifies different switches.
 
 ## How it works
 
 1. The EXE is checked and its installer framework is identified from embedded
-   signature strings.
+   signature strings (ASCII and UTF-16LE).
 2. A WiX source is generated containing the EXE as a component and a deferred,
-   elevated `CustomAction` (type 18) that runs the EXE with the silent
-   switches after files are installed.
+   elevated `CustomAction` (type 18, `Impersonate="no"`) that runs the EXE with
+   the silent switches after files are installed.
 3. `wixl` builds the MSI; the result is verified with `msiinfo` to confirm the
-   payload and custom action are embedded.
+   payload, custom action, and schedule are embedded.
 4. A stable `UpgradeCode` derived from product name and manufacturer is used,
    so rebuilding the package for the same app keeps a consistent identity.
+
+## UAC and unattended deployment
+
+- The package is a per-machine MSI (`InstallScope="perMachine"`), so Windows
+  Installer requests elevation once when it is started from a standard user
+  session. This single consent prompt is the minimum Windows allows for a
+  machine-wide install.
+- The wrapped EXE runs from the elevated MSI service context
+  (`Impersonate="no"`), so it inherits administrator rights and does **not**
+  trigger a second UAC prompt even if the original installer requires
+  administrator privileges.
+- Deploying with `msiexec /i app.msi /qn /norestart` suppresses all MSI and
+  installer UI. Deploying from an already elevated shell, SYSTEM context, or a
+  management tool (Intune, SCCM, GPO, PDQ) removes the UAC prompt entirely.
+- `REBOOT=ReallySuppress` is set in the package, and the wrapped installer is
+  passed its own no-restart switch, so an unattended deployment does not
+  restart the machine. A reboot required by the original installer can still
+  be scheduled by that installer's own rules.
+- No code-signing certificate is bundled. Sign the output MSI and the embedded
+  installer with your organization's Authenticode certificate if SmartScreen
+  or publisher verification is required.
 
 ## Web app
 
@@ -125,7 +153,11 @@ Live deployment: <https://crypter.support-teams.co/> (basic auth required).
   wrapped installer itself can still be 64-bit and runs in 64-bit mode.
 - A non-zero exit code from the embedded installer fails the MSI installation
   and rolls it back.
+- Silent behavior depends on the original installer honoring its documented
+  switches. The generic `/S` fallback is best-effort for unrecognized EXEs;
+  use `--silent-args` for custom installers.
+- True zero-prompt installation requires an elevated deployment context; a
+  standard-user double-click of a per-machine MSI always shows one UAC prompt.
 - The build host must have `wixl` (Linux/macOS via msitools). Building on
   Windows requires msitools in WSL or a similar environment.
-- The web app has no authentication; anyone with the domain can upload and
-  build packages. Add basic auth in Caddy if it should stay private.
+- The web app is protected by HTTP basic auth at the reverse proxy.

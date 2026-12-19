@@ -42,12 +42,23 @@ class DetectionTests(unittest.TestCase):
             "InstallShield setup": ("installshield", '/s /v"/qn'),
             "WixBundle burn": ("burn", "/quiet /norestart"),
             "Advanced Installer": ("advanced-installer", "/exenoui /qn"),
+            "InstallAware setup": ("installaware", "/s"),
+            "InstallAnywhere launcher": ("installanywhere", "-i silent"),
+            "BitRock InstallBuilder": ("bitrock", "--mode unattended"),
+            "Wise Installation System": ("wise", "/s"),
+            "SquirrelAwareVersion": ("squirrel", "--silent"),
         }
         for marker, (key, args_prefix) in cases.items():
             exe = make_exe(self.tmp, f"{key}.exe", marker.encode())
             detected_key, _label, args = exe2msi.detect_installer(exe)
             self.assertEqual(detected_key, key)
             self.assertTrue(args.startswith(args_prefix), args)
+
+    def test_detects_utf16_signatures(self):
+        exe = make_exe(self.tmp, "unicode.exe", "Inno Setup".encode("utf-16le"))
+        self.assertEqual(exe2msi.detect_installer(exe)[0], "inno")
+        exe = make_exe(self.tmp, "unicode-nsis.exe", "Nullsoft Install System".encode("utf-16le"))
+        self.assertEqual(exe2msi.detect_installer(exe)[0], "nsis")
 
     def test_unknown_framework(self):
         exe = make_exe(self.tmp, "plain.exe", b"nothing recognizable")
@@ -72,7 +83,10 @@ class DetectionTests(unittest.TestCase):
         if HAVE_MSIINFO:
             self.assertIn("/S", msi_export(out, "CustomAction"))
             self.assertIn("RunWrappedInstaller", msi_export(out, "InstallExecuteSequence"))
-            self.assertIn("A & B \"Tools\"", msi_export(out, "Property"))
+            props = msi_export(out, "Property")
+            self.assertIn("A & B \"Tools\"", props)
+            self.assertIn("REBOOT", props)
+            self.assertIn("ReallySuppress", props)
 
     @unittest.skipUnless(HAVE_WIXL, "wixl not installed")
     def test_silent_args_override_for_unknown_installer(self):
@@ -83,10 +97,16 @@ class DetectionTests(unittest.TestCase):
         if HAVE_MSIINFO:
             self.assertIn("/quiet", msi_export(out, "CustomAction"))
 
-    def test_unknown_installer_without_args_fails(self):
+    @unittest.skipUnless(HAVE_WIXL, "wixl not installed")
+    def test_unknown_installer_uses_generic_fallback(self):
         exe = make_exe(self.tmp, "mystery.exe", b"opaque")
-        with self.assertRaises(exe2msi.BuildError):
-            exe2msi.build_msi(exe, self.tmp / "mystery.msi")
+        out = self.tmp / "mystery.msi"
+        result = exe2msi.build_msi(exe, out)
+        self.assertEqual(result["type"], "generic")
+        self.assertEqual(result["silent_args"], exe2msi.GENERIC_SILENT_ARGS)
+        if HAVE_MSIINFO:
+            self.assertIn("/S", msi_export(out, "CustomAction"))
+            self.assertIn("ReallySuppress", msi_export(out, "Property"))
 
     def test_rejects_msi_and_non_pe_inputs(self):
         msi_like = self.tmp / "already.msi"
