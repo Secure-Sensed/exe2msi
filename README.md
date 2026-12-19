@@ -107,14 +107,22 @@ The same converter is available as a website (`webserver.py`, stdlib Python
 only, no extra packages). It listens on `127.0.0.1:8093` by default and is
 served under systemd as `exe2msi-web`.
 
-- UI: drag in an `.exe`, fill in product name / publisher / version, click
-  **Build MSI**, then download the result.
+- UI: animated sign-in page, drag-and-drop installer upload, package identity
+  form, live build progress, verified result panel with deployment command,
+  and a recent-builds history with download and remove actions.
+- Authentication: application-level sessions with PBKDF2-SHA256 hashes,
+  HTTP-only cookies, login rate limiting, and a 12-hour idle lifetime.
 - API:
+  - `POST /api/login` with JSON credentials → session cookie
+  - `POST /api/logout` → revoke session
+  - `GET /api/session` → current sign-in state
   - `POST /api/jobs?filename=setup.exe&name=...&manufacturer=...&version=...&type=...&silent_args=...`
     with the raw EXE as the request body → `202 {"id": "..."}`
-  - `GET /api/jobs/<id>` → status (`building`, `done`, `error`) and package info
+  - `GET /api/jobs` → recent jobs
+  - `GET /api/jobs/<id>` → status (`queued`, `building`, `done`, `error`) and package info
   - `GET /api/jobs/<id>/download` → resulting `.msi`
-  - `GET /api/health` → `{"ok": true, "wixl": true}`
+  - `DELETE /api/jobs/<id>` → remove a finished job
+  - `GET /api/health` → engine status, version, and framework catalogue
 - Environment variables: `EXE2MSI_PORT` (8093), `EXE2MSI_HOST` (127.0.0.1),
   `EXE2MSI_DATA` (`./data/jobs`), `EXE2MSI_MAX_UPLOAD_MB` (500),
   `EXE2MSI_JOB_TTL_MIN` (60).
@@ -124,23 +132,39 @@ served under systemd as `exe2msi-web`.
 
 ### Exposing a domain
 
-The site runs behind HTTP basic auth (TLS is automatic via Caddy). Run the
-helper to install the systemd unit, append the secured Caddy site block,
-validate, and reload Caddy:
+The site uses TLS via Caddy and its own sign-in page with server-side sessions.
+Run the helper to install the systemd unit, write the login configuration,
+append the secured Caddy site block, validate, and reload Caddy:
 
 ```bash
 sudo ./deploy/setup-domain.sh your.domain.example
 ```
 
 It generates a random password unless `EXE2MSI_WEB_PASSWORD` is set (username
-`exe2msi` by default via `EXE2MSI_WEB_USER`) and saves the login to
+`exe2msi` by default via `EXE2MSI_WEB_USER`), stores only the PBKDF2 hash in
+`/etc/exe2msi-web.env` (root-only), and saves the login record to
 `/etc/exe2msi-web-credentials` (root-only, mode 600).
 
 Or add `deploy/Caddyfile.snippet` to `/etc/caddy/Caddyfile` manually (replace
-`YOUR.DOMAIN` and the bcrypt hash) and reload Caddy. DNS for the domain must
-point at this server so Caddy can obtain a certificate.
+`YOUR.DOMAIN`) and reload Caddy. DNS for the domain must point at this server so
+Caddy can obtain a certificate.
 
 Live deployment: <https://crypter.support-teams.co/> (basic auth required).
+
+## Source EXE signatures and Flutter/Flet desktop apps
+
+- The original installer is stored and executed byte-for-byte, so its embedded
+  Authenticode signature is not stripped or modified. SmartScreen evaluates the
+  outermost file that is downloaded or launched: the MSI. Sign the generated MSI
+  with your own certificate (for example with `osslsigncode` or `signtool`) to
+  present a trusted publisher.
+- Flutter Desktop and Flet desktop builds are usually **application folders**
+  (the `.exe` plus DLLs and a `data/` directory), not single-file installers.
+  Wrapping only the `.exe` would break those apps because their dependencies are
+  missing. Use the framework's installer output (for example an Inno Setup or
+  NSIS installer built by `flutter_distributor`, MSIX, or your packaging tool)
+  as the input, or package the full application folder with a native MSI authoring
+  tool. A plain portable folder is not a supported exe2msi input.
 
 ## Limitations
 
@@ -160,4 +184,6 @@ Live deployment: <https://crypter.support-teams.co/> (basic auth required).
   standard-user double-click of a per-machine MSI always shows one UAC prompt.
 - The build host must have `wixl` (Linux/macOS via msitools). Building on
   Windows requires msitools in WSL or a similar environment.
-- The web app is protected by HTTP basic auth at the reverse proxy.
+- The MSI wrapper preserves the embedded EXE byte-for-byte, so an existing
+  Authenticode signature on the original installer remains valid. The wrapper
+  MSI itself is unsigned and needs its own code-signing certificate.

@@ -11,6 +11,7 @@ Environment=EXE2MSI_PORT=8093
 Environment=EXE2MSI_DATA=/home/malonestime/projects/exe2msi/data/jobs
 Environment=EXE2MSI_MAX_UPLOAD_MB=500
 Environment=EXE2MSI_JOB_TTL_MIN=60
+EnvironmentFile=-/etc/exe2msi-web.env
 ExecStart=/usr/bin/python3 /home/malonestime/projects/exe2msi/webserver.py
 Restart=always
 RestartSec=3
