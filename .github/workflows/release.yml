@@ -1,0 +1,62 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (for example v2.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build release bundle
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install msitools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends msitools
+
+      - name: Run tests
+        run: python -m unittest -v test_exe2msi test_web_e2e
+
+      - name: Build source bundle and checksums
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          mkdir -p dist/exe2msi
+          cp -r exe2msi.py webserver.py static deploy README.md test_exe2msi.py test_web_e2e.py dist/exe2msi/
+          find dist/exe2msi -name '__pycache__' -type d -prune -exec rm -rf {} +
+          tar -C dist -czf "dist/exe2msi-${TAG}.tar.gz" exe2msi
+          (cd dist && sha256sum "exe2msi-${TAG}.tar.gz" > "exe2msi-${TAG}.tar.gz.sha256")
+          cat "dist/exe2msi-${TAG}.tar.gz.sha256"
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "dist/exe2msi-${TAG}.tar.gz" "dist/exe2msi-${TAG}.tar.gz.sha256" \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" "dist/exe2msi-${TAG}.tar.gz" "dist/exe2msi-${TAG}.tar.gz.sha256" \
+              --repo "$GITHUB_REPOSITORY" --title "exe2msi ${TAG}" --generate-notes
+          fi

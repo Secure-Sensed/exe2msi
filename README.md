@@ -125,7 +125,9 @@ served under systemd as `exe2msi-web`.
   - `GET /api/health` → engine status, version, and framework catalogue
 - Environment variables: `EXE2MSI_PORT` (8093), `EXE2MSI_HOST` (127.0.0.1),
   `EXE2MSI_DATA` (`./data/jobs`), `EXE2MSI_MAX_UPLOAD_MB` (500),
-  `EXE2MSI_JOB_TTL_MIN` (60).
+  `EXE2MSI_JOB_TTL_MIN` (60), `EXE2MSI_MAX_CONCURRENT_BUILDS` (2),
+  `EXE2MSI_AUTH_USER` (`exe2msi`), `EXE2MSI_AUTH_PASSWORD_HASH`,
+  `EXE2MSI_SESSION_TTL_MIN` (720).
 - Uploads are stored under `data/jobs/<job-id>/` and deleted after the TTL;
   finished jobs are kept in memory only, so a restart clears the download list.
 - Run locally: `python3 webserver.py`
@@ -149,7 +151,40 @@ Or add `deploy/Caddyfile.snippet` to `/etc/caddy/Caddyfile` manually (replace
 `YOUR.DOMAIN`) and reload Caddy. DNS for the domain must point at this server so
 Caddy can obtain a certificate.
 
-Live deployment: <https://crypter.support-teams.co/> (basic auth required).
+Live deployment: <https://crypter.support-teams.co/> (application sign-in required).
+
+## Testing and CI/CD
+
+Run the full suite locally (requires `wixl` and `msiinfo`):
+
+```bash
+python3 -m unittest -v test_exe2msi test_web_e2e
+```
+
+- `test_exe2msi.py` covers framework detection (ASCII and UTF-16LE), version
+  handling, MSI property/schedule generation, and input validation.
+- `test_web_e2e.py` starts the web server on an ephemeral port and exercises
+  health, auth guards, sign-in, logouts, upload validation, a full
+  upload → build → download → delete cycle, and verifies the downloaded MSI
+  tables with `msiinfo`.
+
+GitHub Actions workflows:
+
+- `.github/workflows/ci.yml` runs both suites on Python 3.9, 3.12, and 3.13
+  for every push and pull request, validates the shell scripts, and then
+  deploys `main` to production over SSH after all test jobs pass.
+- `.github/workflows/release.yml` runs on `v*` tags (or manual dispatch) and
+  publishes a versioned source tarball with a SHA-256 checksum to GitHub
+  Releases.
+- `deploy/deploy.sh` is the server-side deployment entry point. It pulls
+  `main` with fast-forward only, runs the test suite, installs the systemd
+  unit, restarts `exe2msi-web`, polls `/api/health`, and rolls the checkout
+  back to the previous revision if a step fails.
+
+Deployment secrets configured on the repository: `DEPLOY_HOST`,
+`DEPLOY_USER`, `DEPLOY_PORT`, `DEPLOY_PATH`, `DEPLOY_SSH_KEY`, and pinned
+`DEPLOY_KNOWN_HOSTS`. The deploy key is dedicated to CI and can be removed
+from `~/.ssh/authorized_keys` on the server at any time.
 
 ## Source EXE signatures and Flutter/Flet desktop apps
 
