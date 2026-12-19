@@ -25,6 +25,10 @@ Environment:
   EXE2MSI_AUTH_USER            dashboard username (default exe2msi)
   EXE2MSI_AUTH_PASSWORD_HASH   PBKDF2 hash from: webserver.py --hash-password
   EXE2MSI_SESSION_TTL_MIN      sign-in lifetime in minutes (default 720)
+  EXE2MSI_SIGN_PFX             PKCS#12 bundle used to Authenticode-sign output MSIs
+  EXE2MSI_SIGN_CERT / _KEY     PEM certificate + key alternative to _SIGN_PFX
+  EXE2MSI_SIGN_PASSWORD        password for the signing certificate bundle/key
+  EXE2MSI_TIMESTAMP_URL        RFC 3161 timestamp URL (default: DigiCert)
 """
 
 import hashlib
@@ -63,6 +67,15 @@ SESSION_TTL_SECONDS = int(os.environ.get("EXE2MSI_SESSION_TTL_MIN", "720")) * 60
 COOKIE_NAME = "exe2msi_session"
 MAX_CONCURRENT_BUILDS = max(1, int(os.environ.get("EXE2MSI_MAX_CONCURRENT_BUILDS", "2")))
 BUILD_SLOTS = threading.Semaphore(MAX_CONCURRENT_BUILDS)
+
+SIGN_PFX = os.environ.get("EXE2MSI_SIGN_PFX", "").strip()
+SIGN_CERT = os.environ.get("EXE2MSI_SIGN_CERT", "").strip()
+SIGN_KEY = os.environ.get("EXE2MSI_SIGN_KEY", "").strip()
+SIGN_PASSWORD = os.environ.get("EXE2MSI_SIGN_PASSWORD", "")
+SIGN_TIMESTAMP_URL = (
+    os.environ.get("EXE2MSI_TIMESTAMP_URL", "").strip() or exe2msi.DEFAULT_TIMESTAMP_URL
+)
+SIGNING_ENABLED = bool(SIGN_PFX or (SIGN_CERT and SIGN_KEY))
 
 PBKDF2_ITERATIONS = 310_000
 LOGIN_WINDOW_SECONDS = 300
@@ -169,6 +182,7 @@ def _public_job(job: dict) -> dict:
     return {k: job.get(k) for k in (
         "id", "status", "phase", "error", "filename",
         "detected", "detected_label", "silent_args",
+        "signed", "signer", "signature_trusted",
         "output_name", "download_name", "size_bytes", "created_at",
     )}
 
@@ -294,6 +308,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {
                 "ok": True,
                 "wixl": bool(shutil.which("wixl")),
+                "signing": SIGNING_ENABLED,
                 "version": self.server_version,
                 "frameworks": [
                     {"key": key, "label": label, "silent_args": args}
@@ -569,6 +584,21 @@ class Handler(BaseHTTPRequestHandler):
                     job["status"] = "building"
                     job["phase"] = "Building MSI"
             result = exe2msi.build_msi(upload_path, output_path, **options)
+            signature = None
+            if SIGNING_ENABLED:
+                with JOBS_LOCK:
+                    job = JOBS.get(job_id)
+                    if job is not None:
+                        job["phase"] = "Signing MSI"
+                signature = exe2msi.sign_msi(
+                    output_path,
+                    pfx=SIGN_PFX or None,
+                    pfx_password=SIGN_PASSWORD or None,
+                    cert=SIGN_CERT or None,
+                    key=SIGN_KEY or None,
+                    key_password=SIGN_PASSWORD or None,
+                    timestamp_url=SIGN_TIMESTAMP_URL,
+                )
         except exe2msi.BuildError as exc:
             self._finish(job_id, status="error", phase="Failed", error=str(exc))
             return
@@ -585,6 +615,9 @@ class Handler(BaseHTTPRequestHandler):
             detected=result["type"],
             detected_label=result["label"],
             silent_args=result["silent_args"],
+            signed=bool(signature),
+            signer=signature["signer"] if signature else None,
+            signature_trusted=signature["trusted"] if signature else None,
             output_name=output_path.name,
             size_bytes=output_path.stat().st_size,
         )
@@ -641,6 +674,8 @@ def main():
         print("warning: wixl not found; builds will fail until msitools/wixl is installed", file=sys.stderr)
     if not AUTH_HASH:
         print("warning: EXE2MSI_AUTH_PASSWORD_HASH is not set; sign-in is disabled", file=sys.stderr)
+    if SIGNING_ENABLED and not shutil.which("osslsigncode"):
+        print("warning: MSI signing is configured but osslsigncode is not installed", file=sys.stderr)
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     # Clear leftover job folders from earlier runs (jobs are kept in memory only).
     for child in DATA_DIR.iterdir():

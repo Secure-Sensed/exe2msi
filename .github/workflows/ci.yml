@@ -30,12 +30,13 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install msitools (wixl, msiinfo)
+      - name: Install build and signing tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends msitools
+          sudo apt-get install -y --no-install-recommends msitools osslsigncode openssl
           wixl --version
           msiinfo --version
+          osslsigncode --version
 
       - name: Byte-compile sources
         run: python -m py_compile exe2msi.py webserver.py test_exe2msi.py test_web_e2e.py

@@ -13,6 +13,9 @@ import exe2msi  # noqa: E402
 
 HAVE_WIXL = shutil.which("wixl") is not None
 HAVE_MSIINFO = shutil.which("msiinfo") is not None
+HAVE_OSSLSIGNCODE = shutil.which("osslsigncode") is not None
+HAVE_OPENSSL = shutil.which("openssl") is not None
+HAVE_SIGNING = HAVE_WIXL and HAVE_OSSLSIGNCODE and HAVE_OPENSSL
 
 
 def make_exe(directory: Path, name: str, extra: bytes = b"") -> Path:
@@ -136,6 +139,81 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("Inno Setup", proc.stdout)
         self.assertIn("/VERYSILENT", proc.stdout)
+
+    @unittest.skipUnless(HAVE_SIGNING, "wixl, osslsigncode and openssl are required")
+    def test_sign_msi_with_pfx(self):
+        cert = self.tmp / "signer.pem"
+        key = self.tmp / "signer.key"
+        pfx = self.tmp / "signer.pfx"
+        subprocess.run(
+            [
+                "openssl", "req", "-x509", "-newkey", "rsa:2048",
+                "-keyout", str(key), "-out", str(cert), "-days", "30", "-nodes",
+                "-subj", "/CN=Test Publisher/O=Test Org",
+                "-addext", "extendedKeyUsage=codeSigning",
+            ],
+            check=True, capture_output=True, text=True,
+        )
+        subprocess.run(
+            [
+                "openssl", "pkcs12", "-export", "-out", str(pfx),
+                "-inkey", str(key), "-in", str(cert), "-passout", "pass:testpass",
+            ],
+            check=True, capture_output=True, text=True,
+        )
+        exe = make_exe(self.tmp, "setup.exe", b"Inno Setup Setup Data")
+        out = self.tmp / "signed.msi"
+        exe2msi.build_msi(exe, out)
+        signature = exe2msi.sign_msi(
+            out, pfx=pfx, pfx_password="testpass", timestamp_url=None
+        )
+        self.assertTrue(signature["signed"])
+        self.assertTrue(signature["integrity_ok"])
+        self.assertEqual(signature["signer"], "Test Publisher")
+        self.assertFalse(signature["trusted"])  # self-signed test certificate
+        verified = exe2msi.verify_signature(out)
+        self.assertTrue(verified["signed"])
+        if HAVE_MSIINFO:
+            # The signed MSI must still be a valid package with its custom action.
+            self.assertIn("RunWrappedInstaller", msi_export(out, "CustomAction"))
+
+    @unittest.skipUnless(HAVE_SIGNING, "wixl, osslsigncode and openssl are required")
+    def test_sign_msi_with_pem_pair_and_cli(self):
+        cert = self.tmp / "signer.pem"
+        key = self.tmp / "signer.key"
+        subprocess.run(
+            [
+                "openssl", "req", "-x509", "-newkey", "rsa:2048",
+                "-keyout", str(key), "-out", str(cert), "-days", "30", "-nodes",
+                "-subj", "/CN=PEM Publisher",
+                "-addext", "extendedKeyUsage=codeSigning",
+            ],
+            check=True, capture_output=True, text=True,
+        )
+        exe = make_exe(self.tmp, "setup.exe", b"Nullsoft Install System")
+        out = self.tmp / "cli-signed.msi"
+        proc = subprocess.run(
+            [
+                sys.executable, str(Path(exe2msi.__file__)),
+                str(exe), "-o", str(out),
+                "--sign-cert", str(cert), "--sign-key", str(key),
+                "--no-timestamp",
+            ],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Signed:   PEM Publisher", proc.stdout)
+        verified = exe2msi.verify_signature(out)
+        self.assertTrue(verified["signed"])
+        self.assertEqual(verified["signer"], "PEM Publisher")
+
+    def test_sign_msi_requires_certificate_inputs(self):
+        with self.assertRaises(exe2msi.BuildError):
+            exe2msi.sign_msi(self.tmp / "missing.msi")
+        fake = self.tmp / "fake.msi"
+        fake.write_bytes(b"not an msi")
+        with self.assertRaises(exe2msi.BuildError):
+            exe2msi.sign_msi(fake, pfx=self.tmp / "missing.pfx")
 
 
 if __name__ == "__main__":

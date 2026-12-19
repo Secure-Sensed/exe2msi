@@ -28,10 +28,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install msitools
+      - name: Install build and signing tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends msitools
+          sudo apt-get install -y --no-install-recommends msitools osslsigncode openssl
 
       - name: Run tests
         run: python -m unittest -v test_exe2msi test_web_e2e

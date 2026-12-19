@@ -20,6 +20,7 @@ from xml.sax.saxutils import quoteattr
 
 OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 UPGRADE_NAMESPACE = uuid.UUID("8f0c4b8e-3a5e-4e0a-9d63-1a3f7f0e2b11")
+DEFAULT_TIMESTAMP_URL = "http://timestamp.digicert.com"
 
 # (key, human label, magic byte strings found inside the installer, silent switches)
 INSTALLER_TYPES = [
@@ -320,6 +321,126 @@ def verify_msi(msi_path: Path, silent_args: str):
         raise BuildError("built MSI does not schedule RunWrappedInstaller")
 
 
+def verify_signature(msi_path):
+    """Read the Authenticode signature of *msi_path* using osslsigncode.
+
+    Returns a dict with `signed`, `integrity_ok`, `trusted`, `timestamped`,
+    `signer` (certificate CN when present) and `subject`.
+    """
+    msi_path = Path(msi_path)
+    result = {
+        "signed": False,
+        "integrity_ok": False,
+        "trusted": False,
+        "timestamped": False,
+        "signer": None,
+        "subject": None,
+    }
+    osslsigncode = shutil.which("osslsigncode")
+    if not osslsigncode or not msi_path.is_file():
+        return result
+    proc = subprocess.run(
+        [osslsigncode, "verify", "-in", str(msi_path)],
+        capture_output=True,
+        text=True,
+    )
+    output = (proc.stdout or "") + (proc.stderr or "")
+    subject_match = re.search(r"Subject:\s*(.+)", output)
+    if "Signer #0:" not in output or not subject_match:
+        return result
+    subject = subject_match.group(1).strip()
+    cn_match = re.search(r"(?:^|,)\s*CN=([^,]+)", subject)
+    result.update(
+        signed=True,
+        integrity_ok="Number of verified signatures: 1" in output,
+        trusted=proc.returncode == 0,
+        timestamped="Timestamp time" in output,
+        signer=(cn_match.group(1).strip() if cn_match else subject),
+        subject=subject,
+    )
+    return result
+
+
+def sign_msi(msi_path, *, pfx=None, pfx_password=None, cert=None, key=None,
+             key_password=None, timestamp_url=DEFAULT_TIMESTAMP_URL):
+    """Authenticode-sign *msi_path* in place with osslsigncode.
+
+    Pass either a PKCS#12 bundle (`pfx`) or a PEM certificate and private key
+    (`cert` + `key`). An RFC 3161 timestamp is embedded unless `timestamp_url`
+    is falsy. Returns the signature details from `verify_signature`.
+    """
+    msi_path = Path(msi_path)
+    if not msi_path.is_file():
+        raise BuildError(f"MSI file not found: {msi_path}")
+    if pfx and (cert or key):
+        raise BuildError("choose either --sign-pfx or --sign-cert/--sign-key, not both")
+    if not pfx and not (cert and key):
+        raise BuildError(
+            "signing requires a PKCS#12 certificate (--sign-pfx) or both --sign-cert and --sign-key"
+        )
+    osslsigncode = shutil.which("osslsigncode")
+    if not osslsigncode:
+        raise BuildError(
+            "osslsigncode was not found. Install it with: sudo apt-get install -y osslsigncode"
+        )
+
+    if pfx:
+        pfx_path = Path(pfx)
+        if not pfx_path.is_file():
+            raise BuildError(f"certificate bundle not found: {pfx_path}")
+        password = pfx_password or ""
+    else:
+        cert_path = Path(cert)
+        key_path = Path(key)
+        if not cert_path.is_file():
+            raise BuildError(f"certificate not found: {cert_path}")
+        if not key_path.is_file():
+            raise BuildError(f"private key not found: {key_path}")
+        password = key_password or ""
+
+    with tempfile.TemporaryDirectory(prefix="exe2msi-sign-") as tmp:
+        tmp_path = Path(tmp)
+        signed_path = tmp_path / "signed.msi"
+        cmd = [
+            osslsigncode, "sign",
+            "-in", str(msi_path),
+            "-out", str(signed_path),
+            "-h", "sha256",
+            "-add-msi-dse",
+        ]
+        if pfx:
+            cmd += ["-pkcs12", str(Path(pfx))]
+        else:
+            cmd += ["-certs", str(Path(cert)), "-key", str(Path(key))]
+        if password:
+            pass_file = tmp_path / "pass.txt"
+            pass_file.write_text(password, encoding="utf-8")
+            os.chmod(pass_file, 0o600)
+            cmd += ["-readpass", str(pass_file)]
+        elif pfx:
+            cmd += ["-pass", ""]
+        if timestamp_url:
+            cmd += ["-ts", timestamp_url]
+
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0 or not signed_path.is_file():
+            detail = (proc.stderr or proc.stdout or "").strip()
+            raise BuildError(f"osslsigncode failed to sign the MSI:\n{detail}")
+
+        staged = msi_path.parent / (msi_path.name + ".signing")
+        try:
+            shutil.copyfile(signed_path, staged)
+            os.replace(staged, msi_path)
+        finally:
+            if staged.exists():
+                staged.unlink()
+
+    signature = verify_signature(msi_path)
+    if not signature["signed"] or not signature["integrity_ok"]:
+        raise BuildError("MSI signing completed but the signature could not be verified")
+    return signature
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         prog="exe2msi",
@@ -350,6 +471,40 @@ def parse_args(argv=None):
     parser.add_argument("--save-wxs", action="store_true", help="also save the generated WiX source next to the MSI")
     parser.add_argument("--force", action="store_true", help="overwrite an existing output file")
     parser.add_argument("--detect-only", action="store_true", help="only report the detected installer type and exit")
+    signing = parser.add_argument_group("MSI code signing")
+    signing.add_argument(
+        "--sign-pfx",
+        metavar="PATH",
+        default=os.environ.get("EXE2MSI_SIGN_PFX") or None,
+        help="PKCS#12/PFX bundle with the code-signing certificate and key (env: EXE2MSI_SIGN_PFX)",
+    )
+    signing.add_argument(
+        "--sign-cert",
+        metavar="PATH",
+        default=os.environ.get("EXE2MSI_SIGN_CERT") or None,
+        help="PEM certificate chain for signing, used with --sign-key",
+    )
+    signing.add_argument(
+        "--sign-key",
+        metavar="PATH",
+        default=os.environ.get("EXE2MSI_SIGN_KEY") or None,
+        help="PEM private key for signing, used with --sign-cert",
+    )
+    signing.add_argument(
+        "--sign-password",
+        default=os.environ.get("EXE2MSI_SIGN_PASSWORD") or None,
+        help="password for the PFX or private key (env: EXE2MSI_SIGN_PASSWORD)",
+    )
+    signing.add_argument(
+        "--timestamp-url",
+        default=os.environ.get("EXE2MSI_TIMESTAMP_URL", DEFAULT_TIMESTAMP_URL),
+        help=f"RFC 3161 timestamp server (default: {DEFAULT_TIMESTAMP_URL})",
+    )
+    signing.add_argument(
+        "--no-timestamp",
+        action="store_true",
+        help="sign without a timestamp (not recommended for distribution)",
+    )
     return parser.parse_args(argv)
 
 
@@ -385,10 +540,25 @@ def main(argv=None):
             installer_type=args.type,
             save_wxs=args.save_wxs,
         )
+        signature = None
+        if args.sign_pfx or args.sign_cert or args.sign_key:
+            signature = sign_msi(
+                output_path,
+                pfx=args.sign_pfx,
+                pfx_password=args.sign_password,
+                cert=args.sign_cert,
+                key=args.sign_key,
+                key_password=args.sign_password,
+                timestamp_url=None if args.no_timestamp else args.timestamp_url,
+            )
         size = output_path.stat().st_size
         print(f"Detected: {result['label']} ({result['type']})")
         print(f"Switches: {result['silent_args']}")
         print(f"Built:    {output_path} ({size / 1024:.0f} KiB)")
+        if signature:
+            trust = "trusted chain" if signature["trusted"] else "untrusted chain"
+            stamp = "timestamped" if signature["timestamped"] else "no timestamp"
+            print(f"Signed:   {signature['signer']} ({trust}, {stamp})")
         print()
         print("Install silently with:")
         print(f'  msiexec /i "{output_path}" /qn /norestart')

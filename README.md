@@ -1,7 +1,9 @@
 # exe2msi
 
 Wraps a Windows `.exe` installer in an `.msi` package that installs the
-application automatically, with the installer's wizard suppressed.
+application automatically, with the installer's wizard suppressed. Output
+packages can be Authenticode-signed with your code-signing certificate so
+they present a trusted publisher to Windows SmartScreen.
 
 An arbitrary EXE installer cannot be turned into a truly native MSI (its
 payload and logic are opaque), so `exe2msi` builds a standard **wrapper MSI**:
@@ -47,6 +49,51 @@ the MSI or the wrapped EXE.
 | `--save-wxs` | Also keep the generated WiX source (`out.msi.wxs`) next to the MSI |
 | `--force` | Overwrite an existing output file |
 | `--detect-only` | Print the detected framework and silent switches, then exit |
+| `--sign-pfx PATH` | Sign the output MSI with a PKCS#12/PFX code-signing certificate (env: `EXE2MSI_SIGN_PFX`) |
+| `--sign-cert` / `--sign-key` | Sign with a PEM certificate chain and private key instead of a PFX |
+| `--sign-password` | Password for the PFX or private key (env: `EXE2MSI_SIGN_PASSWORD`) |
+| `--timestamp-url URL` | RFC 3161 timestamp server (default: `http://timestamp.digicert.com`) |
+| `--no-timestamp` | Sign without timestamping (not recommended for distribution) |
+
+### Signing the output MSI
+
+```bash
+./exe2msi.py setup.exe -o MyApp.msi \
+  --sign-pfx publisher.pfx --sign-password "$PFX_PASSWORD"
+```
+
+Or with PEM files:
+
+```bash
+./exe2msi.py setup.exe -o MyApp.msi \
+  --sign-cert publisher-chain.pem --sign-key publisher.key
+```
+
+Signing requires `osslsigncode` (`sudo apt-get install -y osslsigncode`) and
+uses SHA-256 with an RFC 3161 timestamp so the signature stays valid after the
+certificate expires. The result is verified automatically after signing.
+
+**Why the EXE signature cannot simply be reused.** An Authenticode signature
+is a cryptographic digest of the exact file bytes. The original EXE keeps its
+own valid signature inside the package, but that signature does not cover the
+MSI, and SmartScreen judges the outermost file you download and launch: the
+MSI. Sign the MSI with your own certificate (ideally the same publisher
+certificate/key used for the EXE, if you control its private key). Without a
+trusted code-signing certificate, Windows SmartScreen will keep warning on the
+MSI even though the embedded EXE is signed.
+
+For SmartScreen reputation:
+
+- An OV code-signing certificate removes "Unknown publisher" and builds
+  reputation over downloads; an EV certificate or Microsoft Trusted Signing
+  gives immediate reputation with most Microsoft customers.
+- A self-signed certificate only removes warnings on machines that explicitly
+trust that certificate (for example via Group Policy, Intune, or a manually
+  installed root in `Trusted Root Certification Authorities` and `Trusted
+  Publishers`). It does not satisfy SmartScreen for public distribution.
+- Timestamping is enabled by default so signatures remain verifiable after
+  the certificate expires. Sign both the embedded EXE (already done by its
+  publisher) and the wrapper MSI with a valid certificate.
 
 ## Auto-detected installers
 
@@ -97,9 +144,11 @@ the installer documentation specifies different switches.
   passed its own no-restart switch, so an unattended deployment does not
   restart the machine. A reboot required by the original installer can still
   be scheduled by that installer's own rules.
-- No code-signing certificate is bundled. Sign the output MSI and the embedded
-  installer with your organization's Authenticode certificate if SmartScreen
-  or publisher verification is required.
+- No code-signing certificate is bundled. Sign the output MSI with your
+  organization's Authenticode certificate (`--sign-pfx` or the web signing
+  environment variables) if SmartScreen or publisher verification is required.
+  The embedded installer keeps its own signature byte-for-byte, but that
+  signature does not cover the wrapper MSI.
 
 ## Web app
 
@@ -128,6 +177,13 @@ served under systemd as `exe2msi-web`.
   `EXE2MSI_JOB_TTL_MIN` (60), `EXE2MSI_MAX_CONCURRENT_BUILDS` (2),
   `EXE2MSI_AUTH_USER` (`exe2msi`), `EXE2MSI_AUTH_PASSWORD_HASH`,
   `EXE2MSI_SESSION_TTL_MIN` (720).
+- Signing configuration: set `EXE2MSI_SIGN_PFX` and `EXE2MSI_SIGN_PASSWORD`
+  (or `EXE2MSI_SIGN_CERT` + `EXE2MSI_SIGN_KEY`) to have every web build signed
+  automatically; optional `EXE2MSI_TIMESTAMP_URL` overrides the timestamp
+  server. When configured, a job reports `signed`, `signer`, and
+  `signature_trusted`, and `/api/health` reports `signing: true`. Store the
+  certificate and password in the root-only `/etc/exe2msi-web.env` environment
+  file (mode 600).
 - Uploads are stored under `data/jobs/<job-id>/` and deleted after the TTL;
   finished jobs are kept in memory only, so a restart clears the download list.
 - Run locally: `python3 webserver.py`
@@ -189,10 +245,10 @@ from `~/.ssh/authorized_keys` on the server at any time.
 ## Source EXE signatures and Flutter/Flet desktop apps
 
 - The original installer is stored and executed byte-for-byte, so its embedded
-  Authenticode signature is not stripped or modified. SmartScreen evaluates the
-  outermost file that is downloaded or launched: the MSI. Sign the generated MSI
-  with your own certificate (for example with `osslsigncode` or `signtool`) to
-  present a trusted publisher.
+  Authenticode signature is not stripped or modified. That signature applies
+  only to the EXE, not the MSI, and cannot be copied onto the MSI. Sign the
+  generated MSI with your own certificate (`--sign-pfx`, or `osslsigncode` /
+  `signtool`) to present a trusted publisher to SmartScreen.
 - Flutter Desktop and Flet desktop builds are usually **application folders**
   (the `.exe` plus DLLs and a `data/` directory), not single-file installers.
   Wrapping only the `.exe` would break those apps because their dependencies are
@@ -221,4 +277,5 @@ from `~/.ssh/authorized_keys` on the server at any time.
   Windows requires msitools in WSL or a similar environment.
 - The MSI wrapper preserves the embedded EXE byte-for-byte, so an existing
   Authenticode signature on the original installer remains valid. The wrapper
-  MSI itself is unsigned and needs its own code-signing certificate.
+  MSI itself is unsigned unless `--sign-pfx`/`--sign-cert` (or the web signing
+  environment variables) is configured with a code-signing certificate.

@@ -426,6 +426,8 @@
     resultTitle.textContent = `${downloadName} is ready`;
     const details = [];
     if (job.detected_label) details.push(job.detected_label);
+    if (job.signed) details.push(`signed: ${job.signer || "Authenticode"}`);
+    else details.push("unsigned");
     if (job.silent_args) details.push(`switches: ${job.silent_args}`);
     if (job.size_bytes) details.push(formatSize(job.size_bytes));
     if (job.filename) details.push(`from ${job.filename}`);

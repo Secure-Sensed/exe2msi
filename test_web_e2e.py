@@ -22,6 +22,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 HAVE_WIXL = shutil.which("wixl") is not None
 HAVE_MSIINFO = shutil.which("msiinfo") is not None
+HAVE_OSSlsigncode = shutil.which("osslsigncode") is not None
+HAVE_OPENSSL = shutil.which("openssl") is not None
+HAVE_SIGNING = HAVE_WIXL and HAVE_OSSlsigncode and HAVE_OPENSSL
 AUTH_USER = "ci-user"
 AUTH_PASSWORD = "correct horse battery staple"
 
@@ -97,6 +100,33 @@ class WebAppE2ETests(unittest.TestCase):
                 "EXE2MSI_AUTH_PASSWORD_HASH": hashed,
             }
         )
+        if HAVE_SIGNING:
+            cert = cls.tmp / "signer.pem"
+            key = cls.tmp / "signer.key"
+            pfx = cls.tmp / "signer.pfx"
+            subprocess.run(
+                [
+                    "openssl", "req", "-x509", "-newkey", "rsa:2048",
+                    "-keyout", str(key), "-out", str(cert), "-days", "30", "-nodes",
+                    "-subj", "/CN=CI Test Publisher",
+                    "-addext", "extendedKeyUsage=codeSigning",
+                ],
+                check=True, capture_output=True, text=True,
+            )
+            subprocess.run(
+                [
+                    "openssl", "pkcs12", "-export", "-out", str(pfx),
+                    "-inkey", str(key), "-in", str(cert), "-passout", "pass:testpass",
+                ],
+                check=True, capture_output=True, text=True,
+            )
+            env.update(
+                {
+                    "EXE2MSI_SIGN_PFX": str(pfx),
+                    "EXE2MSI_SIGN_PASSWORD": "testpass",
+                    "EXE2MSI_TIMESTAMP_URL": "http://timestamp.digicert.com",
+                }
+            )
         cls.log_path = cls.tmp / "server.log"
         cls.log_fh = cls.log_path.open("wb")
         cls.proc = subprocess.Popen(
@@ -146,6 +176,7 @@ class WebAppE2ETests(unittest.TestCase):
         self.assertEqual(status, 200)
         health = json.loads(body)
         self.assertTrue(health["ok"])
+        self.assertEqual(health["signing"], HAVE_SIGNING)
         self.assertIn("inno", [item["key"] for item in health["frameworks"]])
 
         status, headers, _ = client.request("GET", "/")
@@ -210,11 +241,26 @@ class WebAppE2ETests(unittest.TestCase):
         self.assertEqual(job.get("status"), "done", job)
         self.assertEqual(job.get("detected"), "inno")
         self.assertTrue(job.get("silent_args", "").startswith("/VERYSILENT"))
+        if HAVE_SIGNING:
+            self.assertTrue(job.get("signed"), job)
+            self.assertEqual(job.get("signer"), "CI Test Publisher")
+            self.assertFalse(job.get("signature_trusted"))
+        else:
+            self.assertFalse(job.get("signed"), job)
 
         status, _, msi = client.request("GET", f"/api/jobs/{job_id}/download")
         self.assertEqual(status, 200)
         self.assertTrue(msi.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"), "not an MSI")
         self.assertGreater(len(msi), 1024)
+
+        if HAVE_SIGNING:
+            signed_path = self.tmp / "downloaded-signed.msi"
+            signed_path.write_bytes(msi)
+            verify = subprocess.run(
+                ["osslsigncode", "verify", "-in", str(signed_path)],
+                capture_output=True, text=True,
+            )
+            self.assertIn("CI Test Publisher", verify.stdout + verify.stderr)
 
         if HAVE_MSIINFO:
             msi_path = self.tmp / "downloaded.msi"
