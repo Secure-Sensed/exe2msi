@@ -42,7 +42,7 @@ the MSI or the wrapped EXE.
 | --- | --- |
 | `-o, --output PATH` | Output `.msi` path (default: input path with `.msi`) |
 | `--name NAME` | Product name in Programs and Features (default: EXE file name) |
-| `--manufacturer NAME` | Publisher name (default: `Unknown`) |
+| `--manufacturer NAME` | Publisher name (default: detected from the signed EXE, else `Unknown`) |
 | `--version X.Y.Z` | Product version (default: `1.0.0.0`) |
 | `--type TYPE` | Force installer framework: `inno`, `nsis`, `installshield`, `burn`, `advanced-installer`, `installaware`, `installanywhere`, `bitrock`, `wise`, `squirrel`, `generic` |
 | `--silent-args "..."` | Override the switches appended to the embedded EXE |

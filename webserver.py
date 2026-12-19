@@ -508,7 +508,7 @@ class Handler(BaseHTTPRequestHandler):
 
         options = {
             "name": (params.get("name") or [""])[0].strip() or None,
-            "manufacturer": (params.get("manufacturer") or [""])[0].strip() or "Unknown",
+            "manufacturer": (params.get("manufacturer") or [""])[0].strip() or None,
             "version": (params.get("version") or [""])[0].strip() or "1.0.0.0",
             "installer_type": (params.get("type") or ["auto"])[0] or "auto",
         }

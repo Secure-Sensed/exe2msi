@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import exe2msi  # noqa: E402
@@ -110,6 +111,39 @@ class DetectionTests(unittest.TestCase):
         if HAVE_MSIINFO:
             self.assertIn("/S", msi_export(out, "CustomAction"))
             self.assertIn("ReallySuppress", msi_export(out, "Property"))
+
+    def test_detect_publisher_prefers_organization(self):
+        output = (
+            "Signature Index: 0  (Primary Signature)\n"
+            "Signer #0:\n"
+            "\tSubject: CN=Fleetdeck Inc.,O=Fleetdeck Inc.,L=Hermosa Beach,ST=California,C=US\n"
+        )
+        fake = subprocess.CompletedProcess([], 0, stdout=output, stderr="")
+        exe = make_exe(self.tmp, "agent.exe", b"Nullsoft Install System")
+        with mock.patch.object(exe2msi.shutil, "which", return_value="/usr/bin/osslsigncode"), \
+                mock.patch.object(exe2msi.subprocess, "run", return_value=fake):
+            self.assertEqual(exe2msi.detect_publisher(exe), "Fleetdeck Inc.")
+
+    def test_detect_publisher_handles_escaped_and_unsigned(self):
+        self.assertEqual(
+            exe2msi._subject_attribute("CN=Signer,O=DigiCert\\, Inc.,C=US", "O"),
+            "DigiCert, Inc.",
+        )
+        unsigned = subprocess.CompletedProcess([], 1, stdout="", stderr="Failed")
+        exe = make_exe(self.tmp, "plain.exe", b"opaque")
+        with mock.patch.object(exe2msi.shutil, "which", return_value="/usr/bin/osslsigncode"), \
+                mock.patch.object(exe2msi.subprocess, "run", return_value=unsigned):
+            self.assertIsNone(exe2msi.detect_publisher(exe))
+
+    @unittest.skipUnless(HAVE_WIXL, "wixl not installed")
+    def test_build_uses_detected_publisher_as_manufacturer(self):
+        exe = make_exe(self.tmp, "agent.exe", b"Nullsoft Install System")
+        out = self.tmp / "auto.msi"
+        with mock.patch.object(exe2msi, "detect_publisher", return_value="Fleetdeck Inc."):
+            result = exe2msi.build_msi(exe, out)
+        self.assertEqual(result["manufacturer"], "Fleetdeck Inc.")
+        if HAVE_MSIINFO:
+            self.assertIn("Fleetdeck Inc.", msi_export(out, "Property"))
 
     def test_rejects_msi_and_non_pe_inputs(self):
         msi_like = self.tmp / "already.msi"

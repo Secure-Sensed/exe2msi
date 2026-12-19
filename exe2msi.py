@@ -149,6 +149,45 @@ def normalize_version(version: str) -> str:
     return ".".join(parts)
 
 
+def _subject_attribute(subject: str, key: str):
+    """Return attribute *key* from a certificate subject string (e.g. CN=...)."""
+    for part in re.split(r"(?<!\\),", subject):
+        name, sep, value = part.strip().partition("=")
+        if sep and name.strip().upper() == key.upper():
+            return value.strip().replace("\\,", ",").replace("\\\\", "\\")
+    return None
+
+
+def detect_publisher(exe_path):
+    """Return the Authenticode publisher (organization, else CN) of *exe_path*.
+
+    Returns None when the file is unsigned, osslsigncode is unavailable, or the
+    signature cannot be read.
+    """
+    exe_path = Path(exe_path)
+    osslsigncode = shutil.which("osslsigncode")
+    if not osslsigncode or not exe_path.is_file():
+        return None
+    try:
+        proc = subprocess.run(
+            [osslsigncode, "verify", "-in", str(exe_path)],
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        return None
+    output = (proc.stdout or "") + (proc.stderr or "")
+    match = re.search(r"Subject:\s*(.+)", output)
+    if "Signer #0:" not in output or not match:
+        return None
+    subject = match.group(1).strip()
+    for key in ("O", "CN"):
+        value = _subject_attribute(subject, key)
+        if value:
+            return value
+    return None
+
+
 def upgrade_code(name: str, manufacturer: str) -> str:
     """Stable UpgradeCode so rebuilt packages of the same app share identity."""
     return "{" + str(uuid.uuid5(UPGRADE_NAMESPACE, f"{manufacturer}\n{name}")).upper() + "}"
@@ -203,7 +242,7 @@ def render_wxs(name, manufacturer, version, upgrade, payload_name, silent_args, 
 """
 
 
-def build_msi(exe_path, output_path, *, name=None, manufacturer="Unknown",
+def build_msi(exe_path, output_path, *, name=None, manufacturer=None,
               version="1.0.0.0", silent_args=None, installer_type="auto",
               save_wxs=False):
     exe_path = Path(exe_path)
@@ -253,7 +292,7 @@ def build_msi(exe_path, output_path, *, name=None, manufacturer="Unknown",
         silent_args = detected_args
 
     name = (name or exe_path.stem).strip() or "Wrapped Installer"
-    manufacturer = manufacturer.strip() or "Unknown"
+    manufacturer = (manufacturer or "").strip() or detect_publisher(exe_path) or "Unknown"
     version = normalize_version(version)
 
     payload_name = sanitize_filename(exe_path.name)
@@ -456,7 +495,11 @@ def parse_args(argv=None):
     parser.add_argument("input", help="path to the .exe installer")
     parser.add_argument("-o", "--output", help="output .msi path (default: alongside input)")
     parser.add_argument("--name", help="product name shown in Programs and Features (default: exe name)")
-    parser.add_argument("--manufacturer", default="Unknown", help="publisher name (default: Unknown)")
+    parser.add_argument(
+        "--manufacturer",
+        default=None,
+        help="publisher name (default: detected from the signed EXE, else Unknown)",
+    )
     parser.add_argument("--version", default="1.0.0.0", help="product version, e.g. 1.2.3 (default: 1.0.0.0)")
     parser.add_argument(
         "--type",
@@ -553,6 +596,7 @@ def main(argv=None):
             )
         size = output_path.stat().st_size
         print(f"Detected: {result['label']} ({result['type']})")
+        print(f"Publisher: {result['manufacturer']}")
         print(f"Switches: {result['silent_args']}")
         print(f"Built:    {output_path} ({size / 1024:.0f} KiB)")
         if signature:
