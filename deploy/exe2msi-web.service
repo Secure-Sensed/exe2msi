@@ -1,0 +1,19 @@
+[Unit]
+Description=exe2msi web (EXE to silent MSI converter)
+After=network.target
+
+[Service]
+Type=simple
+User=malonestime
+WorkingDirectory=/home/malonestime/projects/exe2msi
+Environment=EXE2MSI_HOST=127.0.0.1
+Environment=EXE2MSI_PORT=8093
+Environment=EXE2MSI_DATA=/home/malonestime/projects/exe2msi/data/jobs
+Environment=EXE2MSI_MAX_UPLOAD_MB=500
+Environment=EXE2MSI_JOB_TTL_MIN=60
+ExecStart=/usr/bin/python3 /home/malonestime/projects/exe2msi/webserver.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

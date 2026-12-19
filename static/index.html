@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>exe2msi — silent MSI builder</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <h1>exe<span>2</span>msi</h1>
+      <p class="tagline">Turn a Windows <code>.exe</code> installer into a silent, automatic <code>.msi</code> package.</p>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="card" id="form-card">
+      <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Choose or drop an .exe installer">
+        <input type="file" id="file-input" accept=".exe" hidden>
+        <div class="drop-icon">⬆</div>
+        <div class="drop-title">Drop an <strong>.exe</strong> installer here</div>
+        <div class="drop-sub">or click to browse &middot; up to 500 MB</div>
+        <div id="file-info" class="file-info hidden"></div>
+      </div>
+
+      <div class="grid">
+        <label>
+          <span>Product name</span>
+          <input type="text" id="name" placeholder="Defaults to the file name" autocomplete="off">
+        </label>
+        <label>
+          <span>Manufacturer</span>
+          <input type="text" id="manufacturer" placeholder="Unknown" autocomplete="off">
+        </label>
+        <label>
+          <span>Version</span>
+          <input type="text" id="version" placeholder="1.0.0.0" autocomplete="off">
+        </label>
+      </div>
+
+      <details class="advanced">
+        <summary>Advanced options</summary>
+        <div class="grid">
+          <label>
+            <span>Installer framework</span>
+            <select id="type">
+              <option value="auto">Auto-detect</option>
+              <option value="inno">Inno Setup</option>
+              <option value="nsis">NSIS</option>
+              <option value="installshield">InstallShield</option>
+              <option value="burn">WiX Burn</option>
+              <option value="advanced-installer">Advanced Installer</option>
+            </select>
+          </label>
+          <label>
+            <span>Silent switches override</span>
+            <input type="text" id="silent-args" placeholder="Auto (framework default)" autocomplete="off">
+          </label>
+        </div>
+        <p class="hint">Unknown installer? Enter the silent switches from its documentation (for example <code>/S</code> or <code>/quiet</code>).</p>
+      </details>
+
+      <div class="actions">
+        <button id="build-btn" class="btn primary" disabled>Build MSI</button>
+        <button id="reset-btn" class="btn ghost hidden">Start over</button>
+      </div>
+
+      <div id="progress" class="progress hidden">
+        <div class="bar"><div id="bar-fill" class="bar-fill"></div></div>
+        <div id="status-text" class="status-text">Uploading…</div>
+      </div>
+
+      <div id="error" class="error hidden"></div>
+
+      <div id="result" class="result hidden">
+        <div class="result-head">
+          <div>
+            <div class="result-title">Your MSI is ready</div>
+            <div id="result-meta" class="result-meta"></div>
+          </div>
+          <a id="download-btn" class="btn primary" href="#" download>Download .msi</a>
+        </div>
+        <div class="cmd-label">Install silently on Windows with:</div>
+        <div class="cmd-row">
+          <code id="install-cmd">msiexec /i app.msi /qn /norestart</code>
+          <button id="copy-cmd" class="btn small ghost" type="button">Copy</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="notes">
+      <h2>How it works</h2>
+      <p>
+        The original installer is embedded in an MSI and executed automatically with its silent
+        switches after files are installed. The wizard never appears — and the MSI itself has no
+        dialogs. Run it with <code>msiexec /i file.msi /qn /norestart</code> for a fully silent install.
+      </p>
+      <p class="fine">
+        Files are processed on the server and deleted automatically after 60 minutes.
+        An arbitrary EXE cannot be converted into a native MSI, so the installed files are created by
+        the original installer and the app keeps its own uninstall entry.
+      </p>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

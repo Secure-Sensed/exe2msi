@@ -1,0 +1,19 @@
+# Add to /etc/caddy/Caddyfile, replacing YOUR.DOMAIN and the bcrypt hash
+# (generate a hash with: caddy hash-password --plaintext 'your-password').
+YOUR.DOMAIN {
+    basic_auth {
+        exe2msi $2a$14$REPLACE_WITH_BCRYPT_HASH
+    }
+    header {
+        Strict-Transport-Security "max-age=31536000"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        -Server
+    }
+    reverse_proxy 127.0.0.1:8093
+    encode gzip
+    request_body {
+        max_size 520MB
+    }
+}

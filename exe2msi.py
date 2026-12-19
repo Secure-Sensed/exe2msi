@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""exe2msi - wrap a Windows .exe installer in a silent, unattended MSI package.
+
+The original installer is embedded in the MSI, staged under Program Files, and
+executed automatically with the silent switches for its installer framework.
+The MSI itself contains no dialogs; run it with `msiexec /i out.msi /qn` for a
+fully silent install.
+"""
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import uuid
+from pathlib import Path
+from xml.sax.saxutils import quoteattr
+
+OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+UPGRADE_NAMESPACE = uuid.UUID("8f0c4b8e-3a5e-4e0a-9d63-1a3f7f0e2b11")
+
+# (key, human label, magic byte strings found inside the installer, silent switches)
+INSTALLER_TYPES = [
+    (
+        "inno",
+        "Inno Setup",
+        [b"Inno Setup", b"JR.Inno.Setup"],
+        "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-",
+    ),
+    (
+        "nsis",
+        "NSIS",
+        [b"Nullsoft Install System", b"Nullsoft.NSIS", b"NullsoftInst"],
+        "/S",
+    ),
+    (
+        "installshield",
+        "InstallShield",
+        [b"InstallShield"],
+        '/s /v"/qn REBOOT=ReallySuppress"',
+    ),
+    (
+        "burn",
+        "WiX Burn bundle",
+        [b".wixburn", b"WixBundle"],
+        "/quiet /norestart",
+    ),
+    (
+        "advanced-installer",
+        "Advanced Installer",
+        [b"Advanced Installer"],
+        "/exenoui /qn",
+    ),
+]
+
+TYPE_BY_KEY = {key: (label, args) for key, label, _sigs, args in INSTALLER_TYPES}
+
+
+class BuildError(Exception):
+    pass
+
+
+def detect_installer(path: Path):
+    """Return (key, label, silent_args) for the EXE at *path*."""
+    data = path.read_bytes()
+    for key, label, signatures, silent_args in INSTALLER_TYPES:
+        if any(sig in data for sig in signatures):
+            return key, label, silent_args
+    return "unknown", "unrecognized installer", None
+
+
+def sanitize_filename(name: str) -> str:
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(" .")
+    return name or "installer"
+
+
+def sanitize_dirname(name: str) -> str:
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", name).strip(" .")
+    return name or "Installer"
+
+
+def normalize_version(version: str) -> str:
+    raw = version.strip().lstrip("vV")
+    if not re.fullmatch(r"\d+(\.\d+){0,3}", raw):
+        raise BuildError(
+            f"invalid version {version!r}: use 1 to 4 dot-separated numbers, e.g. 1.2.3"
+        )
+    parts = raw.split(".")
+    while len(parts) < 3:
+        parts.append("0")
+    while len(parts) < 4:
+        parts.append("0")
+    if any(int(p) > 65535 for p in parts):
+        raise BuildError("version components must be between 0 and 65535")
+    return ".".join(parts)
+
+
+def upgrade_code(name: str, manufacturer: str) -> str:
+    """Stable UpgradeCode so rebuilt packages of the same app share identity."""
+    return "{" + str(uuid.uuid5(UPGRADE_NAMESPACE, f"{manufacturer}\n{name}")).upper() + "}"
+
+
+def render_wxs(name, manufacturer, version, upgrade, payload_name, silent_args, install_dir=None):
+    install_dir = install_dir or sanitize_dirname(name)
+    return f"""<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product
+      Id="*"
+      Name={quoteattr(name)}
+      Language="1033"
+      Version={quoteattr(version)}
+      Manufacturer={quoteattr(manufacturer)}
+      UpgradeCode={quoteattr(upgrade)}>
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" />
+    <Media Id="1" Cabinet="payload.cab" EmbedCab="yes" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFilesFolder">
+        <Directory Id="INSTALLDIR" Name={quoteattr(install_dir)}>
+          <Component Id="WrappedInstaller" Guid="*">
+            <File Id="PayloadFile" Source={quoteattr(payload_name)} KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+
+    <!-- Run the embedded installer automatically with its silent switches. -->
+    <CustomAction
+        Id="RunWrappedInstaller"
+        FileKey="PayloadFile"
+        ExeCommand={quoteattr(silent_args)}
+        Execute="deferred"
+        Return="check"
+        Impersonate="no" />
+
+    <InstallExecuteSequence>
+      <Custom Action="RunWrappedInstaller" After="InstallFiles">NOT Installed</Custom>
+    </InstallExecuteSequence>
+
+    <Feature Id="Main" Title={quoteattr(name)} Level="1">
+      <ComponentRef Id="WrappedInstaller" />
+    </Feature>
+  </Product>
+</Wix>
+"""
+
+
+def build_msi(exe_path, output_path, *, name=None, manufacturer="Unknown",
+              version="1.0.0.0", silent_args=None, installer_type="auto",
+              save_wxs=False):
+    exe_path = Path(exe_path)
+    output_path = Path(output_path)
+
+    if not exe_path.is_file():
+        raise BuildError(f"input file not found: {exe_path}")
+    if exe_path.stat().st_size == 0:
+        raise BuildError(f"input file is empty: {exe_path}")
+
+    with exe_path.open("rb") as fh:
+        head = fh.read(8)
+        if head.startswith(OLE_MAGIC):
+            raise BuildError(
+                f"{exe_path.name} is already an MSI (OLE compound file), not an EXE"
+            )
+        if not head.startswith(b"MZ"):
+            raise BuildError(f"{exe_path.name} is not a Windows executable (no MZ header)")
+
+    if output_path.exists():
+        raise BuildError(f"output file already exists: {output_path} (use --force to overwrite)")
+    if output_path.suffix.lower() != ".msi":
+        raise BuildError("output file must end with .msi")
+
+    wixl = shutil.which("wixl")
+    if not wixl:
+        raise BuildError(
+            "wixl was not found. Install it with: sudo apt-get install -y wixl"
+        )
+
+    # Resolve the installer type and silent switches.
+    detected_key, detected_label, detected_args = detect_installer(exe_path)
+    if installer_type != "auto":
+        if installer_type not in TYPE_BY_KEY:
+            known = ", ".join(["auto", *TYPE_BY_KEY])
+            raise BuildError(f"unknown installer type {installer_type!r} (choose from: {known})")
+        if installer_type != detected_key:
+            detected_key = installer_type
+            detected_label, detected_args = TYPE_BY_KEY[installer_type]
+
+    if silent_args is None:
+        if detected_args is None:
+            raise BuildError(
+                f"could not recognize the installer framework in {exe_path.name}. "
+                "Pass the silent switches explicitly with --silent-args (e.g. --silent-args \"/S\") "
+                "or force a type with --type."
+            )
+        silent_args = detected_args
+
+    name = (name or exe_path.stem).strip() or "Wrapped Installer"
+    manufacturer = manufacturer.strip() or "Unknown"
+    version = normalize_version(version)
+
+    payload_name = sanitize_filename(exe_path.name)
+
+    with tempfile.TemporaryDirectory(prefix="exe2msi-") as tmp:
+        tmp_path = Path(tmp)
+        shutil.copyfile(exe_path, tmp_path / payload_name)
+        wxs = render_wxs(
+            name=name,
+            manufacturer=manufacturer,
+            version=version,
+            upgrade=upgrade_code(name, manufacturer),
+            payload_name=payload_name,
+            silent_args=silent_args,
+        )
+        wxs_path = tmp_path / "package.wxs"
+        wxs_path.write_text(wxs, encoding="utf-8")
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        if save_wxs:
+            Path(str(output_path) + ".wxs").write_text(wxs, encoding="utf-8")
+
+        tmp_msi = tmp_path / "out.msi"
+        proc = subprocess.run(
+            [wixl, "-o", str(tmp_msi), str(wxs_path)],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0 or not tmp_msi.is_file():
+            detail = (proc.stderr or proc.stdout or "").strip()
+            raise BuildError(f"wixl failed to build the MSI:\n{detail}")
+
+        shutil.move(str(tmp_msi), str(output_path))
+
+    verify_msi(output_path, silent_args)
+
+    return {
+        "output": output_path,
+        "type": detected_key,
+        "label": detected_label,
+        "silent_args": silent_args,
+        "name": name,
+        "manufacturer": manufacturer,
+        "version": version,
+    }
+
+
+def verify_msi(msi_path: Path, silent_args: str):
+    """Check that the built MSI embeds the payload and schedules the silent run."""
+    msiinfo = shutil.which("msiinfo")
+    if not msiinfo:
+        return
+    ca = subprocess.run(
+        [msiinfo, "export", str(msi_path), "CustomAction"],
+        capture_output=True, text=True,
+    )
+    if ca.returncode != 0 or "RunWrappedInstaller" not in ca.stdout:
+        raise BuildError("built MSI is missing the RunWrappedInstaller custom action")
+    if silent_args and silent_args not in ca.stdout:
+        raise BuildError("built MSI does not carry the expected silent switches")
+    seq = subprocess.run(
+        [msiinfo, "export", str(msi_path), "InstallExecuteSequence"],
+        capture_output=True, text=True,
+    )
+    if seq.returncode != 0 or "RunWrappedInstaller" not in seq.stdout:
+        raise BuildError("built MSI does not schedule RunWrappedInstaller")
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="exe2msi",
+        description=(
+            "Wrap a Windows .exe installer in an MSI that installs it automatically "
+            "with its silent switches (no installer wizard)."
+        ),
+        epilog=(
+            "Silent install of the resulting package: "
+            "msiexec /i app.msi /qn /norestart"
+        ),
+    )
+    parser.add_argument("input", help="path to the .exe installer")
+    parser.add_argument("-o", "--output", help="output .msi path (default: alongside input)")
+    parser.add_argument("--name", help="product name shown in Programs and Features (default: exe name)")
+    parser.add_argument("--manufacturer", default="Unknown", help="publisher name (default: Unknown)")
+    parser.add_argument("--version", default="1.0.0.0", help="product version, e.g. 1.2.3 (default: 1.0.0.0)")
+    parser.add_argument(
+        "--type",
+        default="auto",
+        choices=["auto", *TYPE_BY_KEY],
+        help="installer framework (default: auto-detect)",
+    )
+    parser.add_argument(
+        "--silent-args",
+        help="override the switches passed to the embedded installer",
+    )
+    parser.add_argument("--save-wxs", action="store_true", help="also save the generated WiX source next to the MSI")
+    parser.add_argument("--force", action="store_true", help="overwrite an existing output file")
+    parser.add_argument("--detect-only", action="store_true", help="only report the detected installer type and exit")
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    exe_path = Path(args.input)
+
+    try:
+        if args.detect_only:
+            if not exe_path.is_file():
+                raise BuildError(f"input file not found: {exe_path}")
+            key, label, silent = detect_installer(exe_path)
+            print(f"Installer framework: {label} ({key})")
+            print(f"Silent switches:     {silent or '(unknown - pass --silent-args)'}")
+            return 0
+
+        output_path = Path(args.output) if args.output else exe_path.with_suffix(".msi")
+        if output_path.exists() and args.force:
+            output_path.unlink()
+
+        print(f"Input:    {exe_path}")
+        print(f"Output:   {output_path}")
+        result = build_msi(
+            exe_path,
+            output_path,
+            name=args.name,
+            manufacturer=args.manufacturer,
+            version=args.version,
+            silent_args=args.silent_args,
+            installer_type=args.type,
+            save_wxs=args.save_wxs,
+        )
+        size = output_path.stat().st_size
+        print(f"Detected: {result['label']} ({result['type']})")
+        print(f"Switches: {result['silent_args']}")
+        print(f"Built:    {output_path} ({size / 1024:.0f} KiB)")
+        print()
+        print("Install silently with:")
+        print(f'  msiexec /i "{output_path}" /qn /norestart')
+        return 0
+    except BuildError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
